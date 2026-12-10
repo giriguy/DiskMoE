@@ -20,7 +20,7 @@ from ..buffer_cache import BufferCache
 from ..feed_forward import FeedForward, FeedForwardConfig
 from ..functional import l2_normalize
 from ..layer_norm import LayerNormConfig
-from ..moe import MoEConfig, MoERouter
+from ..moe import MoEConfig, MoERouter, MoERouting
 from ..moe.parallel_mlp import ParallelMLPBase
 from ..residual_stream import ResidualStream
 from .config import TransformerDataParallelWrappingStrategy
@@ -587,15 +587,29 @@ class MoETransformerBlock(TransformerBlockBase):
         self,
         x: torch.Tensor,
         *,
+        pregated_routing: Optional[MoERouting] = None,
+        next_router: Optional[MoERouter] = None,
         loss_div_factor: Optional[Union[torch.Tensor, float]] = None,
         **kwargs,
-    ) -> torch.Tensor:
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, Optional[MoERouting]]]:
         h = x + self.dropout(self.attention(self.attention_norm(x), **kwargs))
-        return h + self.dropout(
+        moe_input = self.feed_forward_norm(h)
+        next_routing = (
+            None
+            if next_router is None
+            else next_router(moe_input, loss_div_factor=loss_div_factor, **kwargs)
+        )
+        out = h + self.dropout(
             self.feed_forward_moe(
-                self.feed_forward_norm(h), loss_div_factor=loss_div_factor, **kwargs
+                moe_input,
+                routing=pregated_routing,
+                loss_div_factor=loss_div_factor,
+                **kwargs,
             )
         )
+        if pregated_routing is not None or next_router is not None:
+            return out, next_routing
+        return out
 
     def apply_pp(self, pp_mesh: DeviceMesh):
         self.feed_forward_moe.apply_pp(pp_mesh)
@@ -660,6 +674,18 @@ class MoETransformerBlock(TransformerBlockBase):
         wrapping_strategy: TransformerDataParallelWrappingStrategy = TransformerDataParallelWrappingStrategy.full,
         **fsdp_kwargs,
     ):
+        if self.router.pregating and not getattr(self.router, "dp_replicated", False):
+            from torch.distributed.fsdp import MixedPrecisionPolicy
+
+            # Pregating invokes a layer's router directly from the preceding block, so
+            # the router needs its own FSDP wrapper instead of relying on its parent MoE
+            # module to materialize the weight.
+            fully_shard(
+                self.router,
+                mesh=dp_mesh,
+                mp_policy=MixedPrecisionPolicy(param_dtype=torch.float32),
+            )
+
         if wrapping_strategy == TransformerDataParallelWrappingStrategy.fine_grained:
             fsdp_att = cast(FSDPModule, fully_shard(self.attention, mesh=dp_mesh, **fsdp_kwargs))
             fsdp_moe = cast(
@@ -690,34 +716,30 @@ class MoEReorderedNormTransformerBlock(MoETransformerBlock):
         self,
         x: torch.Tensor,
         *,
+        pregated_routing: Optional[MoERouting] = None,
+        next_router: Optional[MoERouter] = None,
         loss_div_factor: Optional[Union[torch.Tensor, float]] = None,
         **kwargs,
-    ) -> torch.Tensor:
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, Optional[MoERouting]]]:
         h = x + self.dropout(self.attention_norm(self.attention(x, **kwargs)))
-        return h + self.dropout(
+        next_routing = (
+            None
+            if next_router is None
+            else next_router(h, loss_div_factor=loss_div_factor, **kwargs)
+        )
+        out = h + self.dropout(
             self.feed_forward_norm(
-                self.feed_forward_moe(h, loss_div_factor=loss_div_factor, **kwargs)
+                self.feed_forward_moe(
+                    h,
+                    routing=pregated_routing,
+                    loss_div_factor=loss_div_factor,
+                    **kwargs,
+                )
             )
         )
-
-    def apply_fsdp(
-        self,
-        dp_mesh: Optional[DeviceMesh] = None,
-        prefetch_factor: int = 0,
-        wrapping_strategy: TransformerDataParallelWrappingStrategy = TransformerDataParallelWrappingStrategy.full,
-        **fsdp_kwargs,
-    ):
-        if wrapping_strategy == TransformerDataParallelWrappingStrategy.fine_grained:
-            fsdp_att = cast(FSDPModule, fully_shard(self.attention, mesh=dp_mesh, **fsdp_kwargs))
-            fsdp_moe = cast(
-                FSDPModule, fully_shard(self.feed_forward_moe, mesh=dp_mesh, **fsdp_kwargs)
-            )
-            fsdp_root = cast(FSDPModule, fully_shard(self, mesh=dp_mesh, **fsdp_kwargs))
-            if prefetch_factor > 0:
-                fsdp_root.set_modules_to_forward_prefetch([fsdp_att])
-                fsdp_att.set_modules_to_forward_prefetch([fsdp_moe])
-        else:
-            fully_shard(self, mesh=dp_mesh, **fsdp_kwargs)
+        if pregated_routing is not None or next_router is not None:
+            return out, next_routing
+        return out
 
 
 @beta_feature
@@ -786,9 +808,19 @@ class MoEHybridTransformerBlockBase(MoETransformerBlock):
         self,
         x: torch.Tensor,
         *,
+        pregated_routing: Optional[MoERouting] = None,
+        next_router: Optional[MoERouter] = None,
         loss_div_factor: Optional[Union[torch.Tensor, float]] = None,
         **kwargs,
-    ) -> torch.Tensor:
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, Optional[MoERouting]]]:
+        if pregated_routing is not None or next_router is not None:
+            return self.pregated_forward(
+                x,
+                pregated_routing=pregated_routing,
+                next_router=next_router,
+                loss_div_factor=loss_div_factor,
+                **kwargs,
+            )
         if not self.use_combined_forward:
             return self.sparse_forward(x, loss_div_factor=loss_div_factor) + self.dense_forward(
                 x, **kwargs
@@ -804,6 +836,18 @@ class MoEHybridTransformerBlockBase(MoETransformerBlock):
             # torch.cuda.default_stream().wait_stream(stream)
             # return h_sparse + h_dense
             return self.combined_forward(x, loss_div_factor=loss_div_factor, **kwargs)
+
+    @abstractmethod
+    def pregated_forward(
+        self,
+        x: torch.Tensor,
+        *,
+        pregated_routing: Optional[MoERouting],
+        next_router: Optional[MoERouter],
+        loss_div_factor: Optional[Union[torch.Tensor, float]] = None,
+        **kwargs,
+    ) -> Tuple[torch.Tensor, Optional[MoERouting]]:
+        raise NotImplementedError
 
     def apply_tp(
         self, tp_mesh: DeviceMesh, *, input_layout: Placement, float8_enabled: bool = False
@@ -830,15 +874,12 @@ class MoEHybridTransformerBlockBase(MoETransformerBlock):
     ):
         from torch.distributed.fsdp import MixedPrecisionPolicy
 
-        # Force router to be full-precision.
-        fsdp_router = cast(
-            FSDPModule,
-            fully_shard(
-                self.feed_forward_moe.router,
-                mesh=dp_mesh,
-                mp_policy=MixedPrecisionPolicy(param_dtype=torch.float32),
-            ),
-        )
+        router_prefetch = []
+        if not getattr(self.router, "dp_replicated", False):
+            fsdp_router = fully_shard(
+                self.router, mesh=dp_mesh, mp_policy=MixedPrecisionPolicy(param_dtype=torch.float32)
+            )
+            router_prefetch.append(cast(FSDPModule, fsdp_router))
 
         if wrapping_strategy == TransformerDataParallelWrappingStrategy.fine_grained:
             if not self.use_combined_forward:
@@ -853,7 +894,7 @@ class MoEHybridTransformerBlockBase(MoETransformerBlock):
                 )
                 fsdp_root = cast(FSDPModule, fully_shard(self, mesh=dp_mesh, **fsdp_kwargs))
                 if prefetch_factor > 0:
-                    fsdp_root.set_modules_to_forward_prefetch([fsdp_router, fsdp_moe, fsdp_att])
+                    fsdp_root.set_modules_to_forward_prefetch([*router_prefetch, fsdp_moe, fsdp_att])
                     fsdp_att.set_modules_to_forward_prefetch([fsdp_mlp])
             else:
                 fsdp_att = cast(
@@ -878,7 +919,7 @@ class MoEHybridTransformerBlockBase(MoETransformerBlock):
 
                 if prefetch_factor > 0:
                     #  fsdp_root.set_modules_to_forward_prefetch([fsdp_att, fsdp_moe])
-                    fsdp_root.set_modules_to_forward_prefetch([fsdp_att, fsdp_router])
+                    fsdp_root.set_modules_to_forward_prefetch([fsdp_att, *router_prefetch])
                     if fsdp_shared_mlp is not None:
                         fsdp_att.set_modules_to_forward_prefetch([fsdp_mlp, fsdp_shared_mlp])
                     else:
@@ -889,6 +930,29 @@ class MoEHybridTransformerBlockBase(MoETransformerBlock):
 
 @beta_feature
 class MoEHybridTransformerBlock(MoEHybridTransformerBlockBase):
+    def pregated_forward(
+        self,
+        x: torch.Tensor,
+        *,
+        pregated_routing: Optional[MoERouting],
+        next_router: Optional[MoERouter],
+        loss_div_factor: Optional[Union[torch.Tensor, float]] = None,
+        **kwargs,
+    ) -> Tuple[torch.Tensor, Optional[MoERouting]]:
+        moe_input = self.feed_forward_moe_norm(x)
+        next_routing = (
+            None
+            if next_router is None
+            else next_router(moe_input, loss_div_factor=loss_div_factor, **kwargs)
+        )
+        sparse = self.feed_forward_moe(
+            moe_input,
+            routing=pregated_routing,
+            loss_div_factor=loss_div_factor,
+            **kwargs,
+        )
+        return self.dropout(sparse) + self.dense_forward(x, **kwargs), next_routing
+
     def dense_forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
         h = x + self.dropout(self.attention(self.attention_norm(x), **kwargs))
         return h + self.dropout(self.feed_forward(self.feed_forward_norm(h)))
@@ -995,6 +1059,30 @@ class MoEHybridTransformerBlock(MoEHybridTransformerBlockBase):
 
 @beta_feature
 class MoEHybridReorderedNormTransformerBlock(MoEHybridTransformerBlockBase):
+    def pregated_forward(
+        self,
+        x: torch.Tensor,
+        *,
+        pregated_routing: Optional[MoERouting],
+        next_router: Optional[MoERouter],
+        loss_div_factor: Optional[Union[torch.Tensor, float]] = None,
+        **kwargs,
+    ) -> Tuple[torch.Tensor, Optional[MoERouting]]:
+        next_routing = (
+            None
+            if next_router is None
+            else next_router(x, loss_div_factor=loss_div_factor, **kwargs)
+        )
+        sparse = self.feed_forward_moe_norm(
+            self.feed_forward_moe(
+                x,
+                routing=pregated_routing,
+                loss_div_factor=loss_div_factor,
+                **kwargs,
+            )
+        )
+        return self.dropout(sparse) + self.dense_forward(x, **kwargs), next_routing
+
     def dense_forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
         h = x + self.dropout(self.attention_norm(self.attention(x, **kwargs)))
         return h + self.dropout(self.feed_forward_norm(self.feed_forward(h)))

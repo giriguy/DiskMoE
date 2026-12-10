@@ -105,6 +105,11 @@ class SpeedMonitorCallback(Callback):
                         self.device_peak_flops_per_second = int(1513e12 * dense_correction)
                     else:  # for SXM and other variants
                         self.device_peak_flops_per_second = int(1979e12 * dense_correction)
+                elif "H200" in device_name:
+                    # https://www.nvidia.com/en-us/data-center/h200/ lists peaks with sparsity.
+                    is_nvl = "NVL" in device_name or "PCIE" in device_name.upper()
+                    sparse_peak = 1671e12 if is_nvl else 1979e12
+                    self.device_peak_flops_per_second = int(sparse_peak * dense_correction)
                 elif "B200" in device_name:
                     # data from https://www.nvidia.com/en-us/data-center/hgx/
                     self.device_peak_flops_per_second = int(4.5e15 * dense_correction)

@@ -132,6 +132,7 @@ class ParallelMLPBase(nn.Module):
         batch_size_per_expert: torch.Tensor,
         detach_mask: Optional[torch.Tensor] = None,
         detach_router: bool = False,
+        shared_mlp: Optional[nn.Module] = None,
     ) -> torch.Tensor:
         """
         :param x: The input of shape ``(N, d_model)``.
@@ -194,6 +195,7 @@ class ParallelMLPBase(nn.Module):
                 bin_ids=bin_ids,
                 bins=bins,
                 batch_size_per_expert=batch_size_per_expert,
+                shared_mlp=shared_mlp,
             )
 
         return x.view(in_shape)
@@ -235,6 +237,7 @@ class ParallelMLPBase(nn.Module):
         bin_ids: torch.Tensor,
         bins: torch.Tensor,
         batch_size_per_expert: torch.Tensor,
+        shared_mlp: Optional[nn.Module] = None,
     ) -> torch.Tensor:
         """
         :param x: The input of shape ``(*, d_model)``.
@@ -280,6 +283,11 @@ class ParallelMLPBase(nn.Module):
             batch_size_per_expert=batch_size_per_expert,
         )
 
+        # Use local, unpermuted tokens for the shared branch in both exchange windows.
+        if shared_mlp is not None:
+            first_tokens, remaining_tokens = x.tensor_split(2, dim=0)
+            shared_first = shared_mlp(first_tokens)
+
         parallel_x_handle.wait()
         parallel_x = self.compute_local_experts(
             parallel_x,
@@ -294,6 +302,9 @@ class ParallelMLPBase(nn.Module):
             parallel_x, send_counts=send_counts, recv_counts=recv_counts
         )
 
+        if shared_mlp is not None:
+            shared_second = shared_mlp(remaining_tokens)
+
         x_handle.wait()
 
         x = self.unpermute(
@@ -304,6 +315,9 @@ class ParallelMLPBase(nn.Module):
             bin_ids=bin_ids,
             bins=bins,
         )
+        if shared_mlp is not None:
+            shared = torch.cat((shared_first, shared_second), dim=0) / (self.top_k + 1)
+            x = shared.add(x, alpha=self.top_k / (self.top_k + 1))
         return x
 
     @abstractmethod

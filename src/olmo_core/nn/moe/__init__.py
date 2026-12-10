@@ -4,7 +4,7 @@ MoE layers.
 
 from .loss import MoELoadBalancingLossGranularity
 from .mlp import DroplessMoEMLP, MoEMLP
-from .moe import DroplessMoE, MoEBase, MoEConfig, MoEType
+from .moe import DroplessMoE, MoEBase, MoEConfig, MoERouting, MoEType
 from .router import (
     MoELinearRouter,
     MoERouter,
@@ -17,6 +17,7 @@ __all__ = [
     "MoEBase",
     "DroplessMoE",
     "MoEConfig",
+    "MoERouting",
     "MoEType",
     "MoEMLP",
     "DroplessMoEMLP",

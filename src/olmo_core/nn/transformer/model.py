@@ -48,7 +48,7 @@ from ..buffer_cache import BufferCache
 from ..functional import l2_normalize
 from ..layer_norm import LayerNormConfig
 from ..lm_head import LMHeadConfig, LMOutputWithLoss
-from ..moe import MoEBase
+from ..moe import MoEBase, MoELinearRouter
 from ..moe.twolevel_batchlb_reducedp_sharedexp_randpool_router import (
     MoETwoLevelBatchLBReduceDPSharedExpRandPoolRouter,
 )
@@ -601,6 +601,8 @@ class Transformer(nn.Module):
                 document_boundaries.append(pos)
 
         # Run each block.
+        pregated_routing = None
+        pregating_next_blocks = getattr(self, "_pregating_next_blocks", {})
         for block_key, block in self.blocks.items():
             block_idx = int(block_key)
             block_kwargs = per_block_kwargs.get(block_idx, {})
@@ -612,15 +614,33 @@ class Transformer(nn.Module):
                 and hasattr(block, "feed_forward_moe")
                 and block.feed_forward_moe is not None
             ):
-                h = block(
-                    h,
+                block_kwargs = dict(
                     document_boundaries=document_boundaries,
                     seg_id=seg_id,
                     **all_block_kwargs,
                     **block_kwargs,
                 )
             else:
-                h = block(h, **all_block_kwargs, **block_kwargs)
+                block_kwargs = dict(**all_block_kwargs, **block_kwargs)
+
+            if block_key in pregating_next_blocks:
+                next_block_key = pregating_next_blocks[block_key]
+                next_router = (
+                    None
+                    if next_block_key is None
+                    else cast(MoETransformerBlock, self.blocks[next_block_key]).router
+                )
+                block_output = block(
+                    h,
+                    pregated_routing=pregated_routing,
+                    next_router=next_router,
+                    **block_kwargs,
+                )
+                if not isinstance(block_output, tuple):
+                    raise RuntimeError("pregated MoE block did not return next-layer routing")
+                h, pregated_routing = block_output
+            else:
+                h = block(h, **block_kwargs)
 
         # Get final logits but again pass-through in case of pipeline parallelism.
         if self.lm_head is not None:
@@ -873,7 +893,29 @@ class Transformer(nn.Module):
         mp_policy = MixedPrecisionPolicy(
             param_dtype=param_dtype or self.dtype, reduce_dtype=reduce_dtype
         )
+        if dp_mesh is None and getattr(self, "pregating_enabled", False):
+            from torch.distributed.device_mesh import init_device_mesh
+
+            dp_mesh = init_device_mesh(
+                get_default_device().type, (torch.distributed.get_world_size(),)
+            )
         fsdp_config = dict(mesh=dp_mesh, mp_policy=mp_policy)
+        # Keep each pregated linear router resident when the preceding block calls it.
+        ignored_params: Set[nn.Parameter] = set()
+        for block in self.blocks.values():
+            router = getattr(block, "router", None)
+            if (
+                isinstance(router, MoELinearRouter)
+                and type(router).get_expert_logits is MoELinearRouter.get_expert_logits
+                and router.pregating
+                and router.tp_mesh is None
+                and dp_mesh is not None
+                and dp_mesh.size() > 1
+            ):
+                router.replicate_for_dp(dp_mesh)
+                ignored_params.add(router.weight)
+        if ignored_params:
+            fsdp_config["ignored_params"] = ignored_params
         # For PP, do not reshard after forward to avoid per-microbatch all-gathers,
         # which can be expensive and non-overlapped
         reshard_after_forward = False if pp_enabled else True
@@ -882,6 +924,7 @@ class Transformer(nn.Module):
             block = cast(TransformerBlockBase, block)
             block.apply_fsdp(
                 dp_mesh=dp_mesh,
+                ignored_params=ignored_params or None,
                 prefetch_factor=prefetch_factor,
                 wrapping_strategy=wrapping_strategy,
                 reshard_after_forward=reshard_after_forward,
@@ -1095,6 +1138,36 @@ class MoETransformer(Transformer):
     :class:`MoETransformerBlock` block types.
     """
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+
+        moe_blocks = [
+            (block_key, cast(MoETransformerBlock, block))
+            for block_key, block in self.blocks.items()
+            if block.is_moe
+        ]
+        pregating_flags = [block.router.pregating for _, block in moe_blocks]
+        if any(pregating_flags) and not all(pregating_flags):
+            raise OLMoConfigurationError(
+                "pregating must be enabled on every MoE router in a transformer"
+            )
+        if any(pregating_flags) and len(moe_blocks) < 2:
+            raise OLMoConfigurationError("pregating requires at least two MoE layers")
+
+        # Keep routers registered under their ordinary layer paths for strict checkpoint
+        # compatibility. At runtime each MoE block invokes the following block's router
+        # and passes its differentiable routing output forward.
+        self._pregating_next_blocks: Dict[str, Optional[str]] = {}
+        if any(pregating_flags):
+            for idx, (block_key, _) in enumerate(moe_blocks):
+                self._pregating_next_blocks[block_key] = (
+                    moe_blocks[idx + 1][0] if idx + 1 < len(moe_blocks) else None
+                )
+
+    @property
+    def pregating_enabled(self) -> bool:
+        return bool(self._pregating_next_blocks)
+
     @property
     def is_moe(self) -> bool:
         return True
@@ -1152,6 +1225,14 @@ class MoETransformer(Transformer):
                 continue
             block = cast(MoETransformerBlock, block)
             block.apply_ep(ep_mesh, **kwargs)
+
+    def apply_pp(self, pp_mesh: DeviceMesh):
+        if self.pregating_enabled:
+            raise OLMoConfigurationError(
+                "pipeline parallelism is not supported with MoE pregating because routing "
+                "outputs must cross block boundaries"
+            )
+        super().apply_pp(pp_mesh)
 
     def prepare_experts_for_fsdp(
         self,

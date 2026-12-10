@@ -6,6 +6,7 @@ from typing import ClassVar, List, Optional, Tuple
 
 import torch.distributed as dist
 
+from olmo_core.aliases import PathOrStr
 from olmo_core.config import StrEnum
 from olmo_core.distributed.utils import (
     backend_supports_cpu,
@@ -195,6 +196,12 @@ class CheckpointerCallback(Callback):
         for path in self._checkpoints_to_remove:
             self._remove_checkpoint(path)
         self._checkpoints_to_remove.clear()
+
+    def post_checkpoint_loaded(self, path: PathOrStr):
+        destination = join_path(self.save_folder, self.checkpointer.checkpoint_dirname(self.step))
+        if str(path) == str(destination):
+            self._latest_checkpoint_step = self.step
+            self._latest_checkpoint_path = str(path)
 
     def pre_train(self):
         if not self.enabled:

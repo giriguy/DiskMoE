@@ -1,4 +1,5 @@
 import logging
+from copy import deepcopy
 from dataclasses import replace
 from test.nn.attention.attention_test import BF16_ATOL, BF16_RTOL
 from typing import Optional, cast
@@ -40,6 +41,7 @@ from olmo_core.nn.transformer import (
     MoEHybridTransformerBlockBase,
     MoEReorderedNormTransformerBlock,
     MoETransformer,
+    MoETransformerBlock,
     TransformerBlockConfig,
     TransformerBlockType,
     TransformerConfig,
@@ -59,6 +61,34 @@ from olmo_core.testing.utils import FLA_MARKS, has_fla
 from olmo_core.utils import get_default_device, seed_all
 
 log = logging.getLogger(__name__)
+
+
+class _PregatingTestExperts(nn.Module):
+    def forward(
+        self,
+        x: torch.Tensor,
+        expert_weights: torch.Tensor,
+        expert_indices: torch.Tensor,
+        batch_size_per_expert: torch.Tensor,
+        **kwargs,
+    ) -> torch.Tensor:
+        del batch_size_per_expert, kwargs
+        weighted_expert_id = (expert_weights * (expert_indices.to(expert_weights.dtype) + 1)).sum(
+            dim=-1, keepdim=True
+        )
+        return x * weighted_expert_id.to(x.dtype)
+
+
+def _get_small_pregating_config() -> TransformerConfig:
+    return TransformerConfig.smallmoe(
+        vocab_size=128,
+        d_model=32,
+        n_layers=3,
+        n_heads=4,
+        num_experts=4,
+        top_k=2,
+        attn_backend=AttentionBackendName.torch,
+    )
 
 
 @pytest.mark.parametrize(
@@ -92,6 +122,121 @@ def test_small_llama2_builder_config(init_device, device):
     # Make sure block_idx is set correctly.
     assert model.blocks["0"].block_idx == 0
     assert model.blocks[str(len(model.blocks) - 1)].block_idx == len(model.blocks) - 1
+
+
+def test_moe_pregating_is_opt_in_and_checkpoint_compatible():
+    standard_config = _get_small_pregating_config()
+    assert isinstance(standard_config.block, TransformerBlockConfig)
+    assert standard_config.block.feed_forward_moe is not None
+    assert standard_config.block.feed_forward_moe.router.pregating is False
+
+    pregated_config = deepcopy(standard_config)
+    assert isinstance(pregated_config.block, TransformerBlockConfig)
+    assert pregated_config.block.feed_forward_moe is not None
+    pregated_config.block.feed_forward_moe.router.pregating = True
+
+    standard_model = standard_config.build(init_device="cpu")
+    pregated_model = pregated_config.build(init_device="cpu")
+    assert isinstance(standard_model, MoETransformer)
+    assert isinstance(pregated_model, MoETransformer)
+    assert standard_model.pregating_enabled is False
+    assert pregated_model.pregating_enabled is True
+    assert standard_model.num_params == pregated_model.num_params
+    assert standard_model.state_dict().keys() == pregated_model.state_dict().keys()
+
+    # Pregating changes when routers execute, not where their parameters are registered.
+    # This keeps ordinary checkpoints strictly loadable in both directions.
+    pregated_model.load_state_dict(standard_model.state_dict(), strict=True)
+    standard_model.load_state_dict(pregated_model.state_dict(), strict=True)
+
+
+def test_moe_pregating_routes_one_layer_ahead_with_gradients_and_aux_losses():
+    config = _get_small_pregating_config()
+    assert isinstance(config.block, TransformerBlockConfig)
+    assert config.block.feed_forward_moe is not None
+    config.block.feed_forward_moe.router.pregating = True
+
+    model = config.build(init_device="cpu")
+    assert isinstance(model, MoETransformer)
+    model.init_weights(device=torch.device("cpu"), max_seq_len=16, max_local_microbatch_size=16)
+
+    router_inputs: dict[str, list[torch.Tensor]] = {str(i): [] for i in range(3)}
+    handles = []
+    for block_key, block in model.blocks.items():
+        block = cast(MoEReorderedNormTransformerBlock, block)
+        block.feed_forward_moe.experts = _PregatingTestExperts()
+
+        def capture_router_input(module, args, kwargs, *, key=block_key):
+            del module, kwargs
+            router_inputs[key].append(args[0].detach().clone())
+
+        handles.append(
+            block.router.register_forward_pre_hook(capture_router_input, with_kwargs=True)
+        )
+
+    input_ids = torch.randint(0, config.vocab_size, (2, 4))
+    output = model(input_ids, labels=input_ids, loss_div_factor=1.0)
+    assert output.loss is not None
+    output.loss.backward()
+
+    for handle in handles:
+        handle.remove()
+
+    # Every router runs exactly once. Routers 0 and 1 both run in the first layer
+    # on the same hidden state; router 2 runs in the second layer for the final layer.
+    assert all(len(inputs) == 1 for inputs in router_inputs.values())
+    torch.testing.assert_close(router_inputs["0"][0], router_inputs["1"][0])
+    assert not torch.equal(router_inputs["1"][0], router_inputs["2"][0])
+
+    for block in model.blocks.values():
+        block = cast(MoEReorderedNormTransformerBlock, block)
+        assert block.router.weight.grad is not None
+        assert torch.count_nonzero(block.router.weight.grad) > 0
+
+    metrics = model.compute_auxiliary_metrics()
+    for block_idx in range(3):
+        assert torch.isfinite(metrics[f"block {block_idx:02d}/load balancing loss"][0])
+        assert torch.isfinite(metrics[f"block {block_idx:02d}/router Z loss"][0])
+
+
+@pytest.mark.parametrize(
+    "block_type",
+    [
+        TransformerBlockType.moe,
+        TransformerBlockType.moe_reordered_norm,
+        TransformerBlockType.moe_hybrid,
+        TransformerBlockType.moe_hybrid_reordered_norm,
+    ],
+)
+def test_moe_pregating_supported_by_all_moe_block_types(block_type: TransformerBlockType):
+    if block_type in {
+        TransformerBlockType.moe_hybrid,
+        TransformerBlockType.moe_hybrid_reordered_norm,
+    }:
+        config = TransformerConfig.small_hybrid_moe(
+            vocab_size=128, d_model=32, n_layers=3, n_heads=4
+        )
+    else:
+        config = _get_small_pregating_config()
+
+    assert isinstance(config.block, TransformerBlockConfig)
+    assert config.block.feed_forward_moe is not None
+    config.block.name = block_type
+    config.block.feed_forward_moe.router.pregating = True
+
+    model = config.build(init_device="cpu")
+    for block in model.blocks.values():
+        block = cast(MoETransformerBlock, block)
+        block.feed_forward_moe.experts = _PregatingTestExperts()
+
+    input_ids = torch.randint(0, config.vocab_size, (2, 4))
+    output = model(input_ids, labels=input_ids, loss_div_factor=1.0)
+    assert output.loss is not None
+    output.loss.backward()
+    assert all(
+        cast(MoETransformerBlock, block).router.weight.grad is not None
+        for block in model.blocks.values()
+    )
 
 
 def check_ngpt_matrices(model: nn.Module, d_model: int):

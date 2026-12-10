@@ -33,7 +33,10 @@ from .router import MoERouterConfig
 if TYPE_CHECKING:
     from olmo_core.train.common import ReduceType
 
-__all__ = ["MoEBase", "MoE", "DroplessMoE", "MoEConfig", "MoEType"]
+
+MoERouting = Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]
+
+__all__ = ["MoEBase", "MoE", "DroplessMoE", "MoEConfig", "MoERouting", "MoEType"]
 
 
 log = logging.getLogger(__name__)
@@ -221,6 +224,7 @@ class MoEBase(nn.Module):
         self,
         x: torch.Tensor,
         *,
+        routing: Optional[MoERouting] = None,
         loss_div_factor: Optional[Union[torch.Tensor, float]] = None,
         **kwargs,
     ) -> torch.Tensor:
@@ -228,13 +232,15 @@ class MoEBase(nn.Module):
         Run the MoE on the input ``x`` of shape ``(*, d_model)``.
 
         :param x: The input of shape ``(*, d_model)``.
+        :param routing: An optional routing decision computed by the preceding MoE
+            layer when pregating is enabled.
 
         :returns: The output of the MoE layer, the optional load-balancing loss, and the optional
             router Z-loss.
         """
-        expert_weights, expert_indices, batch_size_per_expert, router_aux_loss = self.router(
-            x, loss_div_factor=loss_div_factor, **kwargs
-        )
+        if routing is None:
+            routing = self.router(x, loss_div_factor=loss_div_factor, **kwargs)
+        expert_weights, expert_indices, batch_size_per_expert, router_aux_loss = routing
 
         # extension_finetune_mode: read+clear per-slot detach mask stashed by the router.
         # None for any router that doesn't set it, preserving default behavior.
@@ -254,7 +260,7 @@ class MoEBase(nn.Module):
             x = attach_auxiliary_loss(x, router_aux_loss)
 
         shared_out: Optional[torch.Tensor] = None
-        if self.shared_mlp is not None:
+        if self.shared_mlp is not None and not self._ep_enabled:
             shared_out = self.shared_mlp(x)
 
         out = self.experts(
@@ -264,6 +270,7 @@ class MoEBase(nn.Module):
             batch_size_per_expert,
             detach_mask=detach_mask,
             detach_router=detach_router,
+            shared_mlp=self.shared_mlp if self._ep_enabled else None,
         )
 
         if shared_out is not None:

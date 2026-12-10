@@ -18,7 +18,7 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributed import DeviceMesh
-from torch.distributed.tensor import Replicate, Shard, distribute_tensor
+from torch.distributed.tensor import DTensor, Partial, Replicate, Shard, distribute_tensor
 from torch.distributed.tensor.parallel import PrepareModuleInput, parallelize_module
 
 import olmo_core.ops.moe as ops
@@ -100,6 +100,15 @@ class MoERouterConfig(ModuleConfig):
     jitter_eps: Optional[float] = None
     normalize_expert_weights: Optional[float] = None
     uniform_expert_assignment: bool = False
+    pregating: bool = False
+    """
+    Predict routing for the next MoE layer from the current MoE layer's input.
+
+    When enabled on a transformer, the first MoE layer runs both its own router and
+    the next layer's router. Intermediate MoE layers consume the routing decision
+    made by the preceding MoE layer while predicting routing for the following one.
+    The final MoE layer only consumes its pregated routing decision.
+    """
     bias_gamma: Optional[float] = None
     gating_function: MoERouterGatingFunction = MoERouterGatingFunction.softmax
     always_active_experts: Optional[List[int]] = None
@@ -193,6 +202,7 @@ class MoERouter(nn.Module):
         jitter_eps: Optional[float] = None,
         normalize_expert_weights: Optional[float] = None,
         uniform_expert_assignment: bool = False,
+        pregating: bool = False,
         bias_gamma: Optional[float] = None,
         gating_function: MoERouterGatingFunction = MoERouterGatingFunction.softmax,
         always_active_experts: Optional[List[int]] = None,
@@ -208,6 +218,7 @@ class MoERouter(nn.Module):
         self.jitter_eps = jitter_eps
         self.normalize_expert_weights = normalize_expert_weights
         self.uniform_expert_assignment = uniform_expert_assignment
+        self.pregating = pregating
         self.bias_gamma = bias_gamma
         self.gating_function = gating_function
         self.always_active_experts = always_active_experts
@@ -873,6 +884,21 @@ class MoERouter(nn.Module):
         self.cp_mesh = cp_mesh
 
 
+class _LocalRouterWeight(torch.autograd.Function):
+    """Read the full local replica and average its gradient across data-parallel ranks."""
+
+    @staticmethod
+    def forward(ctx, weight: DTensor):
+        ctx.mesh = weight.device_mesh
+        ctx.placements = weight.placements
+        return weight.to_local()
+
+    @staticmethod
+    def backward(ctx, grad):
+        partial = DTensor.from_local(grad, ctx.mesh, [Partial("avg")] * ctx.mesh.ndim)
+        return partial.redistribute(placements=ctx.placements)
+
+
 class MoELinearRouter(MoERouter):
     """
     A simple, learned, linear router.
@@ -889,6 +915,7 @@ class MoELinearRouter(MoERouter):
         # NOTE: this parameter needs to have a large enough first dimension (which would be num experts)
         # in order to be sharded over big world sizes with FSDP. So we flatten it to a single dimension tensor.
         # And for that reason we don't support a 'bias' option.
+        self.dp_replicated = False
         self.weight = nn.Parameter(
             torch.empty(self.num_experts * self.d_model, device=init_device, dtype=dtype)
         )
@@ -906,9 +933,19 @@ class MoELinearRouter(MoERouter):
         return f"in_features={self.d_model}, num_experts={self.num_experts}"
 
     def get_expert_logits(self, x: torch.Tensor) -> torch.Tensor:
-        return F.linear(
-            x.float(), get_local_tensor(self.weight).view(self.num_experts, self.d_model).float()
+        weight = (
+            _LocalRouterWeight.apply(self.weight)
+            if self.dp_replicated
+            else get_local_tensor(self.weight)
         )
+        return F.linear(x.float(), weight.view(self.num_experts, self.d_model).float())
+
+    def replicate_for_dp(self, mesh: DeviceMesh):
+        self.weight = nn.Parameter(
+            distribute_tensor(self.weight, mesh, [Replicate()] * mesh.ndim),
+            requires_grad=self.weight.requires_grad,
+        )
+        self.dp_replicated = True
 
     def apply_tp(self, tp_mesh: DeviceMesh, float8_enabled: bool = False):
         super().apply_tp(tp_mesh, float8_enabled=float8_enabled)
